@@ -1,11 +1,18 @@
 'use strict';
 /**
- * Party Game USA – Booking API (V4.3)
- * Endpoints:  POST /availability   POST /reserve   GET /health
- * Extras:     POST /webhooks/payment-confirmed   POST /admin/manual-bookings
+ * Party Game USA – Booking API v4.4 (matches the V4.3 "Connected" frontend payloads)
  *
- * Runs locally (node server.js), on Render (long-running server) and on
- * Vercel (exports the Express app). See the DATABASE section before going live.
+ *   POST /availability                 live hourly start times
+ *   POST /reserve                      atomic hold -> deposit_pending + checkout_url
+ *   POST /webhooks/payment-confirmed   provider/GHL event -> confirmed
+ *   POST /admin/manual-bookings        block time for native/manual HighLevel bookings
+ *   POST /admin/bookings/cancel        release all linked resources
+ *   POST /admin/bookings/reschedule    move a booking; old time kept if the new one fails
+ *   GET  /health
+ *
+ * AUTHORITATIVE SCHEDULER: this API + its Postgres database. HighLevel calendars are a
+ * mirror/record (see syncToHighLevel). Calendar count in HighLevel does not affect
+ * double-booking protection; the database locks do.
  */
 
 const express = require('express');
@@ -14,360 +21,418 @@ const rateLimit = require('express-rate-limit');
 const crypto = require('crypto');
 const { DateTime } = require('luxon');
 
-/* ------------------------------------------------------------------ */
-/* 1. CONFIG – edit the catalog below to match your real GHL IDs        */
-/* ------------------------------------------------------------------ */
+/* ============================ 1. CONFIG ============================ */
+const TZ = 'America/New_York';
+const DAY_MS = 86400000;
 const CONFIG = {
-  BUSINESS_TZ: 'America/New_York',
-  MANDATORY_BUFFER_MIN: 60, // post-event buffer, always applied
-  DEPOSIT_CENTS: 10000, // flat $100 deposit
+  MANDATORY_BUFFER_MIN: 60, // post-event turnaround on every resource the booking uses
+  MIN_NOTICE_HOURS: 24, // from the actual start timestamp, all experiences
+  DEPOSIT_CENTS: 10000,
+  TAX_RATE: 0.08, // ESTIMATE – final tax is handled on the HL invoice
   HOLD_MINUTES: Number(process.env.HOLD_MINUTES) || 30,
-  // Operating hours (24h clock, Eastern). Mon–Sat only (Sunday closed).
-  HOURS: {
-    truck: { open: 10, close: 21 }, // 10:00 AM – 9:00 PM
-    venue: { open: 12, close: 21 }, // 12:00 PM – 9:00 PM (room, venue, combo)
-  },
   BUFFER_CUTOFF_HOUR: 22, // event end + buffer must finish by 10 PM
-  CHECKOUT_BASE_URL: process.env.CHECKOUT_BASE_URL || 'https://partygameusa.com/checkout',
+  BLACKOUT_DATES: new Set((process.env.BLACKOUT_DATES || '').split(',').map((s) => s.trim()).filter(Boolean)), // YYYY-MM-DD
+  // Interim checkout: the generic HL payment link. A generic link CANNOT prove which booking was paid,
+  // so confirmation must only ever come from the authenticated webhook below. Replace createCheckoutUrl()
+  // with a booking-specific HL invoice/payment link when ready.
+  CHECKOUT_BASE_URL:
+    process.env.CHECKOUT_BASE_URL || 'https://link.starqualitymarketing.com/payment-link/6ad5ca3ec0e70c7fefb757a3',
+  APPROVED_CHECKOUT_HOSTS: (process.env.APPROVED_CHECKOUT_HOSTS || 'link.starqualitymarketing.com')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
 };
 
-/**
- * experience_id -> resources it occupies.
- *   room / venue = the shared "room" resource
- *   truck        = the "truck" resource
- *   combo        = BOTH "room" and "truck"
- * Replace these keys with the experience IDs your website/GHL sends.
- * If an unknown experience_id arrives, the request's `resources` array is used.
- */
+/* ---- Catalog: prices in USD (approved frontend prices). Open 7 days a week. ---- */
+const pk = (hours, price, resources) => ({ hours, price, resources });
 const EXPERIENCES = {
-  'game-truck': ['truck'],
-  'game-room': ['room'],
-  venue: ['room'],
-  'ultimate-combo': ['room', 'truck'],
+  truck: {
+    name: 'Mobile Game Truck', resources: ['truck'], hours: [10, 21], delivery: true, bookable: true,
+    packages: { truck_2: pk(2, 449), truck_3: pk(3, 599), truck_4: pk(4, 749) },
+    addons: ['mobile_bounce'],
+  },
+  room: {
+    name: 'Game Room Birthday Party', resources: ['room'], hours: [12, 21], delivery: false, bookable: true,
+    // CONFIRM WITH VAN: Room 4h is $699 on the frontend but $749 was seen previously.
+    packages: { room_2: pk(2, 399), room_3: pk(3, 549), room_4: pk(4, 699) },
+    addons: ['tramp', 'backdrop', 'decor', 'vr', 'room_bounce'],
+  },
+  venue: { name: 'Private Venue Rental', resources: ['room'], hours: [12, 21], delivery: false, bookable: false, packages: {}, addons: [] },
+  foam: {
+    name: 'Foam Party', resources: ['foam'], hours: [10, 21], delivery: true, bookable: true,
+    packages: { foam_2: pk(2, 750), foam_3: pk(3, 1125), foam_4: pk(4, 1500) }, addons: [],
+  },
+  combo: {
+    name: 'Ultimate Combo', resources: ['room', 'truck'], hours: [12, 21], delivery: false, bookable: true, // BOTH resources
+    packages: { ultimate_2: pk(2, 699), ultimate_3: pk(3, 899), ultimate_4: pk(4, 1099) },
+    addons: ['tramp', 'backdrop', 'decor', 'vr', 'room_bounce'],
+  },
+  bounce: {
+    // resources come from the specific inflatable chosen (package-level)
+    name: 'Moon Bounce & Inflatable Rental', resources: [], hours: [12, 21], delivery: true, bookable: true,
+    packages: {
+      castle_6: pk(6, 270, ['inflatable_castle']),
+      combo_inflatable_6: pk(6, 320, ['inflatable_combo']),
+    },
+    addons: ['generator', 'obstacle', 'water_slide'],
+  },
+  other: { name: 'Other Events & Inquiries', resources: [], hours: [10, 21], delivery: false, bookable: false, packages: {}, addons: [] },
 };
 
-// Optional extra time (minutes) added to the event by add-ons / travel zones.
-// Empty by default = no effect. Example: { 'vr-addon': 30 } / { 'zone-2': 30 }
-const EXTRA_MINUTES = {};
-const TRAVEL_BUFFER_MINUTES = {}; // only applied when the truck is involved
+const ADDONS = {
+  vr: { price: 75 }, tramp: { price: 100 }, backdrop: { price: 100 }, decor: { price: 200 },
+  mobile_bounce: { price: 320 }, room_bounce: { price: 100 }, generator: { price: 100 },
+  obstacle: { price: null }, water_slide: { price: null }, // quote-only: never added to the total
+};
+const EXCLUSIVE = [['decor', 'backdrop']]; // mutually exclusive decorations
 
-/* ------------------------------------------------------------------ */
-/* 2. DATABASE – in-memory store for TESTING ONLY                       */
-/* ------------------------------------------------------------------ */
 /**
- * Everything below `store` is the ONLY code that touches data. To go to
- * production, re-implement these 7 async methods against Supabase/Postgres
- * (or MongoDB) and leave the rest of the file alone.
- *
- * Recommended Postgres/Supabase schema (this is what makes double-booking
- * impossible even with several server instances, e.g. Vercel serverless):
- *
- *   create extension if not exists btree_gist;
- *
- *   create table bookings (
- *     id text primary key,
- *     status text not null
- *       check (status in ('deposit_pending','confirmed','manual','cancelled','expired')),
- *     experience_id text not null, package_id text,
- *     start_at timestamptz not null, end_at timestamptz not null,
- *     buffer_minutes int not null default 60,
- *     hold_expires_at timestamptz,
- *     deposit_cents int, customer jsonb, details jsonb,
- *     created_at timestamptz default now()
- *   );
- *
- *   -- one row per resource a booking occupies (combo = 2 rows)
- *   create table booking_resources (
- *     booking_id text references bookings(id) on delete cascade,
- *     resource text not null check (resource in ('room','truck')),
- *     blocked tstzrange not null,   -- tstzrange(start_at, end_at + buffer)
- *     active boolean not null default true, -- set false on cancel/expired hold
- *     exclude using gist (resource with =, blocked with &&) where (active)
- *   );
- *
- *   create table idempotency_keys (
- *     key text primary key, response jsonb not null, created_at timestamptz default now()
- *   );
- *
- * The EXCLUDE constraint is the atomic lock: a second overlapping insert fails
- * with error code 23P01 -> map that to HTTP 409. The range [start, end+buffer)
- * overlap test is mathematically the same as the spec formula
- *   proposed_start < existing_end_plus_buffer AND existing_start < proposed_end_plus_buffer.
- * Run a scheduled job (pg_cron) to set active=false for holds past hold_expires_at.
- * Supabase JS:  const { createClient } = require('@supabase/supabase-js');
- *               const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY);
- * MongoDB: use a unique/transactional approach or keep Postgres for this part.
+ * Shared equipment consumed by add-ons, e.g. { mobile_bounce: ['moon_bounce'], room_bounce: ['moon_bounce'] }.
+ * Left EMPTY on purpose: inventory/assignments must be confirmed with Van, not invented. If a truck/room
+ * moon-bounce add-on uses the same physical inflatable as the standalone rentals, map it here.
  */
-const memory = { bookings: new Map(), idempotency: new Map() };
+const ADDON_RESOURCES = {};
 
+const TRAVEL = { t0: 0, t1: 75, t2: 100, t3: 150, t4: null }; // t4 = beyond 49 miles: quote only
+
+const KNOWN_RESOURCES = new Set(['truck', 'room', 'foam', 'inflatable_castle', 'inflatable_combo', ...Object.values(ADDON_RESOURCES).flat()]);
+
+/* ============================ 2. STORES ============================ */
+/**
+ * All scheduling data goes through `store`. store.transaction(resources, fn) gives fn() a `tx`
+ * with the same methods and guarantees nobody else can check-then-insert on those resources
+ * at the same time:
+ *   memory   -> per-resource mutex (single process, TESTING ONLY, lost on restart)
+ *   postgres -> BEGIN + pg_advisory_xact_lock per resource (safe across instances) – used when DATABASE_URL is set
+ */
 const isActive = (b, nowMs) =>
-  b.status === 'confirmed' ||
-  b.status === 'manual' ||
-  (b.status === 'deposit_pending' && b.hold_expires_ms > nowMs); // expired holds free the slot
+  b.status === 'confirmed' || b.status === 'manual' || (b.status === 'deposit_pending' && b.hold_expires_ms > nowMs);
 
-const store = {
-  /** Active bookings (confirmed, manual, unexpired holds) touching any of `resources` near the window. */
-  async listBlocking(resources, fromMs, toMs, nowMs) {
-    return [...memory.bookings.values()].filter(
-      (b) =>
-        isActive(b, nowMs) &&
-        b.resources.some((r) => resources.includes(r)) &&
-        b.start_ms < toMs &&
-        b.end_ms > fromMs
-    );
-  },
-  async insert(entry) {
-    memory.bookings.set(entry.id, entry);
-  },
-  async remove(id) {
-    memory.bookings.delete(id);
-  },
-  async getById(id) {
-    return memory.bookings.get(id) || null;
-  },
-  async setStatus(id, status) {
-    const b = memory.bookings.get(id);
-    if (b) b.status = status;
-    return b || null;
-  },
-  async getIdempotent(key) {
-    return memory.idempotency.get(key) || null;
-  },
-  async saveIdempotent(key, body) {
-    memory.idempotency.set(key, body);
-  },
-};
+function createMemoryStore() {
+  const bookings = new Map();
+  const idem = new Map();
+  const tails = new Map();
+  const acquire = (key) => {
+    const prev = tails.get(key) || Promise.resolve();
+    let release;
+    const gate = new Promise((r) => (release = r));
+    const tail = prev.then(() => gate);
+    tails.set(key, tail);
+    return prev.then(() => () => {
+      release();
+      if (tails.get(key) === tail) tails.delete(key);
+    });
+  };
+  const api = {
+    kind: 'memory',
+    async listBlocking(resources, fromMs, toMs, nowMs) {
+      return [...bookings.values()].filter(
+        (b) => isActive(b, nowMs) && b.resources.some((r) => resources.includes(r)) && b.start_ms < toMs && b.end_ms > fromMs
+      );
+    },
+    async insert(e) { bookings.set(e.id, { ...e }); },
+    async remove(id) { bookings.delete(id); },
+    async getById(id) { return bookings.get(id) || null; },
+    async getByExternalRef(ref) { return [...bookings.values()].find((b) => b.external_ref === ref) || null; },
+    async setStatus(id, status, patch = {}) {
+      const b = bookings.get(id);
+      if (!b) return null;
+      Object.assign(b, patch, { status });
+      return b;
+    },
+    async updateTimes(id, startMs, endMs) {
+      const b = bookings.get(id);
+      if (b) Object.assign(b, { start_ms: startMs, end_ms: endMs });
+    },
+    async getIdempotent(key) { return idem.get(key) || null; },
+    async saveIdempotent(key, rec) { idem.set(key, rec); },
+    async transaction(resources, fn) {
+      const releases = [];
+      try {
+        for (const k of [...resources].sort()) releases.push(await acquire(k));
+        return await fn(api);
+      } finally {
+        releases.reverse().forEach((r) => r());
+      }
+    },
+  };
+  return api;
+}
 
-/* ------------------------------------------------------------------ */
-/* 3. LOCKING – per-resource mutex (single process)                     */
-/* ------------------------------------------------------------------ */
-/**
- * Serializes check-then-insert for the same resource inside ONE Node process.
- * It is NOT enough on its own across multiple instances (Vercel serverless,
- * scaled Render). There, rely on the Postgres EXCLUDE constraint above.
- * Locks are taken in sorted order so combo (room+truck) can never deadlock.
- */
-const lockTails = new Map();
-function acquire(key) {
-  const prev = lockTails.get(key) || Promise.resolve();
-  let release;
-  const gate = new Promise((resolve) => (release = resolve));
-  const tail = prev.then(() => gate);
-  lockTails.set(key, tail);
-  return prev.then(() => () => {
-    release();
-    if (lockTails.get(key) === tail) lockTails.delete(key);
+function createPostgresStore(connectionString) {
+  const { Pool } = require('pg'); // npm i pg
+  const pool = new Pool({
+    connectionString,
+    max: 5,
+    ssl: process.env.DATABASE_SSL === 'off' ? false : { rejectUnauthorized: false }, // Supabase/Render need SSL
   });
-}
-async function withResourceLocks(resources, fn) {
-  const releases = [];
-  try {
-    for (const key of [...resources].sort()) releases.push(await acquire(key));
-    return await fn();
-  } finally {
-    releases.reverse().forEach((release) => release());
-  }
+  const FIELDS = ['id', 'status', 'resources', 'start_ms', 'end_ms', 'buffer_minutes', 'hold_expires_ms', 'external_ref', 'created_at'];
+  const toEntry = (row) =>
+    row && {
+      ...row.data,
+      id: row.id, status: row.status, resources: row.resources,
+      start_ms: Number(row.start_ms), end_ms: Number(row.end_ms), buffer_minutes: row.buffer_minutes,
+      hold_expires_ms: row.hold_expires_ms == null ? null : Number(row.hold_expires_ms),
+      external_ref: row.external_ref,
+    };
+  const methods = (db) => ({
+    async listBlocking(resources, fromMs, toMs, nowMs) {
+      const { rows } = await db.query(
+        `select * from bookings
+          where status in ('confirmed','manual','deposit_pending')
+            and (status <> 'deposit_pending' or hold_expires_ms > $4)
+            and resources && $1::text[]
+            and start_ms < $3 and end_ms > $2`,
+        [resources, fromMs, toMs, nowMs]
+      );
+      return rows.map(toEntry);
+    },
+    async insert(e) {
+      const data = Object.fromEntries(Object.entries(e).filter(([k]) => !FIELDS.includes(k)));
+      await db.query(
+        `insert into bookings (id,status,resources,start_ms,end_ms,buffer_minutes,hold_expires_ms,external_ref,data)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [e.id, e.status, e.resources, e.start_ms, e.end_ms, e.buffer_minutes, e.hold_expires_ms || null, e.external_ref || null, data]
+      );
+    },
+    async remove(id) { await db.query('delete from bookings where id=$1', [id]); },
+    async getById(id) { return toEntry((await db.query('select * from bookings where id=$1', [id])).rows[0]); },
+    async getByExternalRef(ref) { return toEntry((await db.query('select * from bookings where external_ref=$1', [ref])).rows[0]); },
+    async setStatus(id, status, patch = {}) {
+      const { rows } = await db.query(
+        `update bookings set status=$2, data = data || $3::jsonb where id=$1 returning *`,
+        [id, status, JSON.stringify(patch)]
+      );
+      return toEntry(rows[0]);
+    },
+    async updateTimes(id, startMs, endMs) {
+      await db.query('update bookings set start_ms=$2, end_ms=$3 where id=$1', [id, startMs, endMs]);
+    },
+    async getIdempotent(key) {
+      const { rows } = await db.query('select response from idempotency_keys where key=$1', [key]);
+      return rows[0] ? rows[0].response : null;
+    },
+    async saveIdempotent(key, rec) {
+      await db.query('insert into idempotency_keys (key,response) values ($1,$2) on conflict (key) do nothing', [key, JSON.stringify(rec)]);
+    },
+  });
+  return {
+    kind: 'postgres',
+    ...methods(pool),
+    async transaction(resources, fn) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        for (const r of [...resources].sort()) await client.query('select pg_advisory_xact_lock(hashtext($1))', [r]); // sorted => no deadlock
+        const out = await fn(methods(client));
+        await client.query('COMMIT');
+        return out;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+  };
 }
 
-/* ------------------------------------------------------------------ */
-/* 4. SCHEDULING LOGIC                                                  */
-/* ------------------------------------------------------------------ */
+const store = process.env.DATABASE_URL ? createPostgresStore(process.env.DATABASE_URL) : createMemoryStore();
+if (store.kind === 'memory') console.warn('WARNING: DATABASE_URL not set – using in-memory store (testing only, data lost on restart).');
+
+/* ======================= 3. VALIDATION & PRICING ======================= */
 class HttpError extends Error {
   constructor(status, message) {
     super(message);
     this.status = status;
   }
 }
+const str = (v, max = 300) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 
-function normalizeResources(list) {
-  const out = new Set();
-  for (const raw of list) {
-    const r = String(raw).toLowerCase().trim();
-    if (['room', 'venue', 'game_room', 'game-room'].includes(r)) out.add('room');
-    else if (r === 'truck') out.add('truck');
-    else if (r === 'combo') {
-      out.add('room');
-      out.add('truck');
-    } else throw new HttpError(400, `Unknown resource "${raw}"`);
-  }
-  return [...out].sort();
-}
-
-function resolveResources(experienceId, resources) {
-  if (EXPERIENCES[experienceId]) return normalizeResources(EXPERIENCES[experienceId]);
-  if (Array.isArray(resources) && resources.length) return normalizeResources(resources);
-  throw new HttpError(400, `Unknown experience_id "${experienceId}" and no valid "resources" supplied`);
-}
-
-/** Validates the shared fields of /availability and /reserve's booking object. */
-function parseSchedulingInput(src) {
+/** Shared by /availability and /reserve. Everything authoritative comes from the catalog, never the browser. */
+function parseScheduling(src) {
   if (!src || typeof src !== 'object') throw new HttpError(400, 'Request body must be a JSON object');
-  const { date, timezone, experience_id, duration_minutes, buffer_minutes, resources, extra_ids, travel_id } = src;
-
-  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new HttpError(400, 'date must be YYYY-MM-DD');
-  if (typeof experience_id !== 'string' || !experience_id) throw new HttpError(400, 'experience_id is required');
-  if (!Number.isInteger(duration_minutes) || duration_minutes < 30 || duration_minutes > 720)
-    throw new HttpError(400, 'duration_minutes must be an integer between 30 and 720');
-  const bufferIn = buffer_minutes === undefined ? 0 : buffer_minutes;
-  if (!Number.isInteger(bufferIn) || bufferIn < 0 || bufferIn > 240)
-    throw new HttpError(400, 'buffer_minutes must be an integer between 0 and 240');
-  if (extra_ids !== undefined && (!Array.isArray(extra_ids) || extra_ids.length > 30))
-    throw new HttpError(400, 'extra_ids must be an array');
-  if (timezone !== undefined && !DateTime.now().setZone(String(timezone)).isValid)
-    throw new HttpError(400, 'timezone must be a valid IANA zone, e.g. America/New_York');
-  // NOTE: `timezone` is the customer's zone (informational). All hours/slots are
-  // computed in CONFIG.BUSINESS_TZ (Eastern), which is what the business operates in.
-
-  const day = DateTime.fromISO(date, { zone: CONFIG.BUSINESS_TZ }).startOf('day');
+  const dateStr = src.date || src.event_date;
+  if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) throw new HttpError(400, 'date must be YYYY-MM-DD');
+  const day = DateTime.fromISO(dateStr, { zone: TZ }).startOf('day');
   if (!day.isValid) throw new HttpError(400, 'date is not a valid calendar date');
+  if (src.timezone !== undefined && !DateTime.now().setZone(String(src.timezone)).isValid) throw new HttpError(400, 'invalid timezone');
+  // `timezone` is informational: all hours and slots are computed in America/New_York (DST-aware).
 
-  const res = resolveResources(experience_id, resources);
-  const extraMin = (extra_ids || []).reduce((sum, id) => sum + (EXTRA_MINUTES[id] || 0), 0);
-  const travelMin = res.includes('truck') && travel_id ? TRAVEL_BUFFER_MINUTES[travel_id] || 0 : 0;
+  const exp = EXPERIENCES[src.experience_id];
+  if (!exp) throw new HttpError(400, 'Unknown experience_id');
+  if (!exp.bookable) throw new HttpError(422, 'This experience is quote-only and cannot be booked online');
+  const pkg = exp.packages[src.package_id];
+  if (!pkg) throw new HttpError(400, 'Unknown package_id for this experience');
+  if (src.duration_minutes !== undefined && src.duration_minutes !== pkg.hours * 60) throw new HttpError(400, 'duration_minutes does not match package');
+
+  const extras = [...new Set(Array.isArray(src.extra_ids) ? src.extra_ids.map(String) : [])];
+  for (const id of extras) if (!exp.addons.includes(id)) throw new HttpError(400, `Add-on "${id}" is not available for ${exp.name}`);
+  for (const pair of EXCLUSIVE) if (pair.every((id) => extras.includes(id))) throw new HttpError(400, `${pair.join(' and ')} cannot be combined`);
+
+  let travelId = null;
+  if (exp.delivery) {
+    travelId = String(src.travel_id || '');
+    if (!(travelId in TRAVEL)) throw new HttpError(400, 'travel_id is required for delivery experiences');
+    if (TRAVEL[travelId] === null) throw new HttpError(422, 'Travel beyond 49 miles requires a quote – please call');
+  }
+
+  const bufferIn = src.buffer_minutes === undefined ? 0 : src.buffer_minutes;
+  if (!Number.isInteger(bufferIn) || bufferIn < 0 || bufferIn > 240) throw new HttpError(400, 'invalid buffer_minutes');
+
+  const resources = [...new Set([...(pkg.resources || exp.resources), ...extras.flatMap((id) => ADDON_RESOURCES[id] || [])])].sort();
+  if (!resources.length) throw new HttpError(500, 'No resources mapped for this booking');
 
   return {
-    day,
-    resources: res,
-    durationMin: duration_minutes + extraMin,
-    bufferMin: Math.max(CONFIG.MANDATORY_BUFFER_MIN, bufferIn) + travelMin,
+    dateStr, day, expId: src.experience_id, exp, pkgId: src.package_id, pkg, extras, travelId, resources,
+    durationMin: pkg.hours * 60,
+    bufferMin: Math.max(CONFIG.MANDATORY_BUFFER_MIN, bufferIn), // one post-event buffer, not stacked
   };
 }
 
-/** Hourly start times that satisfy operating hours + the 9 PM end / 10 PM buffer rule. */
-function candidateStarts(day, resources, durationMin, bufferMin) {
-  if (day.weekday === 7) return []; // Sunday closed
-  const hours = resources.includes('room') ? CONFIG.HOURS.venue : CONFIG.HOURS.truck; // combo => room hours
-  const hardClose = day.set({ hour: hours.close });
+function priceBooking(r, taxExemptClaimed) {
+  const lines = [{ name: r.pkgId, cents: r.pkg.price * 100 }];
+  let pending = false;
+  for (const id of r.extras) {
+    if (ADDONS[id].price == null) pending = true;
+    else lines.push({ name: id, cents: ADDONS[id].price * 100 });
+  }
+  if (r.travelId) lines.push({ name: `travel_${r.travelId}`, cents: TRAVEL[r.travelId] * 100 });
+  const subtotal = lines.reduce((s, l) => s + l.cents, 0);
+  const tax = taxExemptClaimed ? 0 : Math.round(subtotal * CONFIG.TAX_RATE);
+  const total = subtotal + tax;
+  return {
+    lines, subtotal_cents: subtotal, tax_cents: tax, total_cents: total,
+    deposit_cents: CONFIG.DEPOSIT_CENTS, balance_cents: Math.max(total - CONFIG.DEPOSIT_CENTS, 0),
+    price_needs_confirmation: pending, tax_exempt_pending_verification: !!taxExemptClaimed,
+  };
+}
+
+/* ======================= 4. SCHEDULING LOGIC ======================= */
+/** Hourly starts that finish by closing, with buffer done by 10 PM, no blackout, and >= minStartMs (notice). */
+function candidateStarts(day, hours, durationMin, bufferMin, minStartMs) {
+  if (CONFIG.BLACKOUT_DATES.has(day.toISODate())) return [];
+  const hardClose = day.set({ hour: hours[1] });
   const bufferCutoff = day.set({ hour: CONFIG.BUFFER_CUTOFF_HOUR });
   const out = [];
-  for (let h = hours.open; h < hours.close; h++) {
+  for (let h = hours[0]; h < hours[1]; h++) {
     const start = day.set({ hour: h });
     const end = start.plus({ minutes: durationMin });
-    if (end > hardClose || end.plus({ minutes: bufferMin }) > bufferCutoff) break; // later starts only end later
-    out.push(start);
+    if (end > hardClose || end.plus({ minutes: bufferMin }) > bufferCutoff) break;
+    if (start.toMillis() >= minStartMs) out.push(start);
   }
   return out;
 }
+const minStart = (now) => now + CONFIG.MIN_NOTICE_HOURS * 3600000;
 
-/** Spec formula: proposed_start < existing_end+buffer AND existing_start < proposed_end+buffer */
-function overlaps(pStartMs, pEndMs, pBufferMin, existing) {
-  const eBuf = Math.max(CONFIG.MANDATORY_BUFFER_MIN, existing.buffer_minutes || 0) * 60000;
-  return pStartMs < existing.end_ms + eBuf && existing.start_ms < pEndMs + pBufferMin * 60000;
+/** proposed_start < existing_end+buffer AND existing_start < proposed_end+buffer (checks before AND after). */
+function overlaps(pStart, pEnd, pBufMin, e) {
+  const eBuf = Math.max(CONFIG.MANDATORY_BUFFER_MIN, e.buffer_minutes || 0) * 60000;
+  return pStart < e.end_ms + eBuf && e.start_ms < pEnd + pBufMin * 60000;
 }
 
-function parseStart(b) {
-  let dt;
-  if (b.start_iso) dt = DateTime.fromISO(String(b.start_iso), { setZone: true }).setZone(CONFIG.BUSINESS_TZ);
-  else if (b.start_time)
-    dt = DateTime.fromFormat(`${b.date} ${String(b.start_time).trim().toUpperCase()}`, 'yyyy-MM-dd h:mm a', {
-      zone: CONFIG.BUSINESS_TZ,
-      locale: 'en-US',
-    });
-  else throw new HttpError(400, 'booking.start_time (e.g. "12:00 PM") or booking.start_iso is required');
-  if (!dt.isValid) throw new HttpError(400, 'Could not parse the requested start time');
-  return dt;
+function parseStart(src, dateStr) {
+  const label = src.start_time || src.event_start_time;
+  const iso = src.start_iso || src.event_start_iso;
+  let fromLabel = null;
+  if (label) {
+    fromLabel = DateTime.fromFormat(`${dateStr} ${String(label).trim().toUpperCase()}`, 'yyyy-MM-dd h:mm a', { zone: TZ, locale: 'en-US' });
+    if (!fromLabel.isValid) throw new HttpError(400, 'Could not parse start time');
+  }
+  let fromIso = null;
+  if (iso) {
+    fromIso = DateTime.fromISO(String(iso), { setZone: true });
+    if (!fromIso.isValid) throw new HttpError(400, 'Could not parse start_iso');
+  }
+  if (!fromLabel && !fromIso) throw new HttpError(400, 'start time is required');
+  if (fromLabel && fromIso && fromLabel.toMillis() !== fromIso.toMillis()) throw new HttpError(400, 'start time and ISO timestamp disagree');
+  return (fromLabel || fromIso).setZone(TZ);
 }
 
 const newBookingId = () => 'PGU-' + crypto.randomBytes(5).toString('hex').toUpperCase();
 
-/**
- * HIGHLEVEL / PAYMENT HOOK – build the deposit checkout link.
- * Replace with a real call, e.g.:
- *   - HighLevel API (https://services.leadconnectorhq.com, Private Integration token in
- *     process.env.HL_TOKEN): create an invoice/order or payment link for DEPOSIT_CENTS and
- *     return its URL; also upsert the contact + create an opportunity in your bookings pipeline.
- *   - or Square/Stripe: create a payment link with metadata { booking_id } and return it.
- * Throwing here releases the hold and returns HTTP 502.
- */
+/** Interim checkout builder – restricted to approved HTTPS provider domains. Replace with booking-specific HL invoice/link. */
 async function createCheckoutUrl(entry) {
   const url = new URL(CONFIG.CHECKOUT_BASE_URL);
+  if (url.protocol !== 'https:' || !CONFIG.APPROVED_CHECKOUT_HOSTS.includes(url.hostname)) throw new Error('Checkout host not approved');
   url.searchParams.set('booking_id', entry.id);
-  url.searchParams.set('amount_cents', String(CONFIG.DEPOSIT_CENTS));
   return url.toString();
 }
 
 /**
- * Lock -> (idempotency replay) -> validate slot -> conflict check -> insert. All atomic per resource.
- * Returns { code, body } so callers just send it.
+ * HIGHLEVEL MIRROR (outbound). Called after the database commit; failures are logged and must be reconciled,
+ * never allowed to break the reservation. Events: hold_created | confirmed | cancelled | rescheduled.
+ * With a Private Integration token (process.env.HL_TOKEN, API base https://services.leadconnectorhq.com):
+ *   - upsert ONE contact and ONE opportunity per booking (never per resource) and ONE invoice for the balance
+ *   - create one appointment per resource calendar (Combo = Truck calendar + Room calendar, linked by entry.id in the notes)
+ *   - map entry.experience_id/package_id/extra_ids/travel_id to real HL calendar, staff and service IDs here
+ * INBOUND (native/manual HL bookings blocking the website): in HL, add a workflow "Appointment created/updated/cancelled"
+ * -> webhook POST /admin/manual-bookings (or /admin/bookings/cancel, /reschedule) with external_ref = HL appointment id.
  */
-async function attemptPlace({ r, start, status, details, idempotencyKey, enforceHours = true }) {
-  const startMs = start.toMillis();
-  const endMs = start.plus({ minutes: r.durationMin }).toMillis();
+async function syncToHighLevel(event, entry) {
+  void event; void entry; // TODO: implement with HL_TOKEN
+}
+const fireSync = (event, entry) => syncToHighLevel(event, entry).catch((e) => console.error('HL sync failed', event, entry && entry.id, e.message));
 
-  return withResourceLocks(r.resources, async () => {
+/** lock -> idempotency replay -> slot validation -> conflict check -> insert -> checkout; atomic per resource set. */
+async function attemptPlace({ resources, startMs, endMs, bufferMin, status, details, idempotencyKey, fingerprint, validate, externalRef }) {
+  const result = await store.transaction(resources, async (tx) => {
     if (idempotencyKey) {
-      const prior = await store.getIdempotent(idempotencyKey);
-      if (prior) return { code: 200, body: prior }; // safe retry: same answer, no new hold
+      const prior = await tx.getIdempotent(idempotencyKey);
+      if (prior) {
+        if (prior.fp !== fingerprint) return { code: 422, body: { status: 'idempotency_conflict', message: 'This idempotency_key was used for a different booking.' } };
+        return { code: 200, body: prior.body };
+      }
     }
-
     const now = Date.now();
-    if (enforceHours) {
-      const ok = candidateStarts(r.day, r.resources, r.durationMin, r.bufferMin).some((c) => c.toMillis() === startMs);
-      if (!ok || startMs <= now)
-        return { code: 422, body: { status: 'invalid_slot', message: 'Requested start is outside operating hours or in the past.' } };
-    }
+    if (validate && !validate(now))
+      return { code: 422, body: { status: 'invalid_slot', message: 'That start time is outside operating hours, inside the 24-hour notice window, or blacked out.' } };
 
-    const nearby = await store.listBlocking(r.resources, startMs - 86400000, endMs + 86400000, now);
-    if (nearby.some((e) => overlaps(startMs, endMs, r.bufferMin, e)))
+    const nearby = await tx.listBlocking(resources, startMs - DAY_MS, endMs + DAY_MS, now);
+    if (nearby.some((e) => overlaps(startMs, endMs, bufferMin, e)))
       return { code: 409, body: { status: 'conflict', message: 'That time is no longer available.' } };
 
     const entry = {
-      id: newBookingId(),
-      status,
-      resources: r.resources,
-      start_ms: startMs,
-      end_ms: endMs,
-      buffer_minutes: r.bufferMin,
-      created_at: new Date().toISOString(),
-      ...details,
+      id: newBookingId(), status, resources, start_ms: startMs, end_ms: endMs, buffer_minutes: bufferMin,
+      external_ref: externalRef || null, created_at: new Date().toISOString(), ...details,
     };
-    if (status === 'deposit_pending') {
-      entry.hold_expires_ms = now + CONFIG.HOLD_MINUTES * 60000;
-      entry.deposit_cents = CONFIG.DEPOSIT_CENTS;
-    }
-    await store.insert(entry); // <- with Postgres, a 23P01 exclusion error here => return 409
+    if (status === 'deposit_pending') entry.hold_expires_ms = now + CONFIG.HOLD_MINUTES * 60000;
+    await tx.insert(entry);
 
     let body;
     if (status === 'deposit_pending') {
       try {
         body = {
-          status: 'deposit_pending',
-          booking_id: entry.id,
-          deposit_cents: CONFIG.DEPOSIT_CENTS,
-          hold_expires_at: new Date(entry.hold_expires_ms).toISOString(),
-          checkout_url: await createCheckoutUrl(entry),
+          status: 'deposit_pending', booking_id: entry.id, deposit_cents: CONFIG.DEPOSIT_CENTS,
+          hold_expires_at: new Date(entry.hold_expires_ms).toISOString(), checkout_url: await createCheckoutUrl(entry),
         };
       } catch (err) {
-        await store.remove(entry.id); // release the hold
-        console.error('Checkout creation failed:', err);
-        throw new HttpError(502, 'Could not create checkout link. Please try again.');
+        await tx.remove(entry.id); // release the hold (Postgres also rolls back)
+        console.error('Checkout creation failed:', err.message);
+        throw new HttpError(502, 'Could not create checkout link. No booking was made.');
       }
-    } else {
-      body = { status, booking_id: entry.id };
-    }
-    if (idempotencyKey) await store.saveIdempotent(idempotencyKey, body);
-    return { code: 200, body };
+    } else body = { status, booking_id: entry.id };
+    if (idempotencyKey) await tx.saveIdempotent(idempotencyKey, { fp: fingerprint, body });
+    return { code: 200, body, entry };
   });
+  if (result.entry && status !== 'manual') fireSync('hold_created', result.entry); // manual bookings originate in HL: never echo them back
+  return result;
 }
 
-/* ------------------------------------------------------------------ */
-/* 5. EXPRESS APP                                                       */
-/* ------------------------------------------------------------------ */
+/* ============================ 5. EXPRESS APP ============================ */
 const app = express();
-app.set('trust proxy', 1); // Render/Vercel sit behind a proxy (needed for rate limiting)
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '50kb' }));
 
-// CORS: partygameusa.com (+www). Add more (GHL preview domain, staging) via ALLOWED_ORIGINS="https://a.com,https://b.com"
+// CORS: partygameusa.com (+www). Add the GHL preview/funnel domain via ALLOWED_ORIGINS="https://a.com,https://b.com"
 const allowedOrigins = new Set([
-  'https://partygameusa.com',
-  'https://www.partygameusa.com',
+  'https://partygameusa.com', 'https://www.partygameusa.com',
   ...(process.env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
 ]);
 app.use(
   cors({
     origin(origin, cb) {
-      if (!origin) return cb(null, true); // server-to-server calls (GHL workflows, curl) send no Origin
-      if (allowedOrigins.has(origin)) return cb(null, true);
+      if (!origin || allowedOrigins.has(origin)) return cb(null, true); // no Origin = server-to-server (GHL workflows, curl)
       return cb(new HttpError(403, 'Origin not allowed'));
     },
     methods: ['GET', 'POST', 'OPTIONS'],
@@ -375,128 +440,175 @@ app.use(
     maxAge: 86400,
   })
 );
-
-app.use(rateLimit({ windowMs: 60000, limit: 60, standardHeaders: true, legacyHeaders: false }));
+app.use(rateLimit({ windowMs: 60000, limit: 120, standardHeaders: true, legacyHeaders: false }));
 
 const safeEqual = (a, b) => {
   const x = Buffer.from(String(a || ''));
   const y = Buffer.from(String(b || ''));
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 };
-// Optional shared secret for /availability and /reserve. Only use when calling from a server
-// or GHL workflow – anything embedded in browser JS is public.
-const requireApiKey = (req, _res, next) =>
-  !process.env.API_KEY || safeEqual(req.get('x-api-key'), process.env.API_KEY)
-    ? next()
-    : next(new HttpError(401, 'Invalid API key'));
-
 const wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);
+const adminAuth = (req, _res, next) => {
+  if (!process.env.ADMIN_API_KEY) return next(new HttpError(503, 'ADMIN_API_KEY is not configured'));
+  return safeEqual(req.get('x-admin-key'), process.env.ADMIN_API_KEY) ? next() : next(new HttpError(401, 'Bad admin key'));
+};
 
-app.get('/health', (_req, res) => res.json({ ok: true, version: '4.3' }));
+app.get('/health', (_req, res) => res.json({ ok: true, version: '4.4', store: store.kind }));
 
-// POST /availability
-app.post(
-  '/availability',
-  requireApiKey,
-  wrap(async (req, res) => {
-    const r = parseSchedulingInput(req.body);
-    const now = Date.now();
-    const existing = await store.listBlocking(r.resources, r.day.minus({ days: 1 }).toMillis(), r.day.plus({ days: 2 }).toMillis(), now);
+// ---- POST /availability (fails closed: any error => non-200, frontend shows "unavailable") ----
+app.post('/availability', wrap(async (req, res) => {
+  const r = parseScheduling(req.body);
+  const now = Date.now();
+  const existing = await store.listBlocking(r.resources, r.day.minus({ days: 1 }).toMillis(), r.day.plus({ days: 2 }).toMillis(), now);
+  const slots = candidateStarts(r.day, r.exp.hours, r.durationMin, r.bufferMin, minStart(now)).filter((s) => {
+    const a = s.toMillis();
+    const b = s.plus({ minutes: r.durationMin }).toMillis();
+    return !existing.some((e) => overlaps(a, b, r.bufferMin, e));
+  });
+  res.json({ available_start_times: slots.map((s) => s.setLocale('en-US').toFormat('h:mm a')) });
+}));
 
-    const slots = candidateStarts(r.day, r.resources, r.durationMin, r.bufferMin).filter((start) => {
-      const s = start.toMillis();
-      const e = start.plus({ minutes: r.durationMin }).toMillis();
-      return s > now && !existing.some((b) => overlaps(s, e, r.bufferMin, b));
-    });
+// ---- POST /reserve  { idempotency_key, booking } ----
+app.post('/reserve', wrap(async (req, res) => {
+  const { idempotency_key, booking } = req.body || {};
+  if (typeof idempotency_key !== 'string' || idempotency_key.length < 8 || idempotency_key.length > 200)
+    throw new HttpError(400, 'idempotency_key (8-200 chars) is required');
+  const r = parseScheduling(booking);
+  const start = parseStart(booking, r.dateStr);
+  const startMs = start.toMillis();
+  const endMs = start.plus({ minutes: r.durationMin }).toMillis();
 
-    res.json({ available_start_times: slots.map((s) => s.setLocale('en-US').toFormat('h:mm a')) });
-  })
-);
+  const customer = { first_name: str(booking.first_name, 80), last_name: str(booking.last_name, 80), email: str(booking.email, 200).toLowerCase(), phone: str(booking.phone, 40) };
+  if (!customer.first_name || !customer.last_name) throw new HttpError(400, 'Name is required');
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(customer.email)) throw new HttpError(400, 'Valid email is required');
+  if (customer.phone.replace(/\D/g, '').length < 10) throw new HttpError(400, 'Valid phone is required');
+  if (booking.terms_agreed !== 'Yes') throw new HttpError(400, 'Terms must be accepted');
+  if (r.exp.delivery && !(str(booking.address1) && str(booking.city) && str(booking.state) && str(booking.postal_code)))
+    throw new HttpError(400, 'Event address is required for delivery experiences');
 
-// POST /reserve   body: { idempotency_key, booking }
-app.post(
-  '/reserve',
-  requireApiKey,
-  wrap(async (req, res) => {
-    const { idempotency_key, booking } = req.body || {};
-    if (typeof idempotency_key !== 'string' || idempotency_key.length < 8 || idempotency_key.length > 200)
-      throw new HttpError(400, 'idempotency_key (8-200 chars) is required');
+  const pricing = priceBooking(r, booking.tax_exempt === 'Yes'); // browser prices are ignored
+  const fingerprint = crypto.createHash('sha256')
+    .update(JSON.stringify([r.expId, r.pkgId, [...r.extras].sort(), r.travelId, startMs, customer.email]))
+    .digest('hex');
 
-    const r = parseSchedulingInput(booking);
-    const start = parseStart(booking);
-
-    const result = await attemptPlace({
-      r,
-      start,
-      status: 'deposit_pending',
-      idempotencyKey: idempotency_key,
-      details: {
-        experience_id: booking.experience_id,
-        package_id: booking.package_id || null,
-        extra_ids: booking.extra_ids || [],
-        travel_id: booking.travel_id || null,
-        customer: booking.customer || null, // { name, email, phone } – pass through to your DB/GHL
+  const result = await attemptPlace({
+    resources: r.resources, startMs, endMs, bufferMin: r.bufferMin, status: 'deposit_pending',
+    idempotencyKey: idempotency_key, fingerprint,
+    validate: (now) => candidateStarts(r.day, r.exp.hours, r.durationMin, r.bufferMin, minStart(now)).some((c) => c.toMillis() === startMs),
+    details: {
+      experience_id: r.expId, package_id: r.pkgId, duration_min: r.durationMin, extra_ids: r.extras, travel_id: r.travelId,
+      customer, pricing,
+      event: {
+        event_date: r.dateStr, event_start_time: str(booking.event_start_time, 20), guest_count: str(String(booking.guest_count || ''), 10),
+        event_category: str(booking.event_category), address1: str(booking.address1), city: str(booking.city), state: str(booking.state, 2).toUpperCase(),
+        postal_code: str(booking.postal_code, 10), parking_notes: str(booking.parking_notes, 500), special_notes: str(booking.special_notes, 500),
+        special_requests: str(booking.special_requests, 1000),
       },
-    });
-    res.status(result.code).json(result.body);
-  })
-);
+      source: str(booking.source, 100),
+    },
+  });
+  res.status(result.code).json(result.body);
+}));
 
-// POST /webhooks/payment-confirmed  { booking_id }  -> turns a hold into a confirmed reservation.
-// Point your payment provider / GHL workflow webhook here (header: x-webhook-secret).
-app.post(
-  '/webhooks/payment-confirmed',
-  wrap(async (req, res) => {
-    if (!process.env.PAYMENT_WEBHOOK_SECRET) throw new HttpError(503, 'PAYMENT_WEBHOOK_SECRET is not configured');
-    if (!safeEqual(req.get('x-webhook-secret'), process.env.PAYMENT_WEBHOOK_SECRET)) throw new HttpError(401, 'Bad secret');
-    const b = await store.getById(String((req.body || {}).booking_id || ''));
-    if (!b) throw new HttpError(404, 'Booking not found');
-    // A paid booking is confirmed even if the hold technically lapsed, provided the slot is still free.
-    if (b.status === 'deposit_pending' && b.hold_expires_ms <= Date.now()) {
-      const clash = (await store.listBlocking(b.resources, b.start_ms - 86400000, b.end_ms + 86400000, Date.now())).some(
-        (e) => e.id !== b.id && overlaps(b.start_ms, b.end_ms, b.buffer_minutes, e)
-      );
-      if (clash) throw new HttpError(409, 'Hold expired and the slot was taken – refund required');
+// ---- POST /webhooks/payment-confirmed  { booking_id, amount_cents, payment_id } ----
+// Only an authenticated provider/GHL event confirms a booking. A browser redirect is NOT proof of payment.
+app.post('/webhooks/payment-confirmed', wrap(async (req, res) => {
+  if (!process.env.PAYMENT_WEBHOOK_SECRET) throw new HttpError(503, 'PAYMENT_WEBHOOK_SECRET is not configured');
+  if (!safeEqual(req.get('x-webhook-secret'), process.env.PAYMENT_WEBHOOK_SECRET)) throw new HttpError(401, 'Bad secret');
+  const { booking_id, amount_cents, payment_id } = req.body || {};
+  if (amount_cents !== CONFIG.DEPOSIT_CENTS) throw new HttpError(422, 'Deposit amount mismatch');
+  const b = await store.getById(String(booking_id || ''));
+  if (!b) throw new HttpError(404, 'Booking not found');
+  if (b.status === 'confirmed') return res.json({ status: 'confirmed', booking_id: b.id, duplicate: true }); // duplicate provider event
+  if (b.status === 'cancelled') throw new HttpError(409, 'Booking was cancelled – refund/reconcile manually');
+
+  const out = await store.transaction(b.resources, async (tx) => {
+    const fresh = await tx.getById(b.id);
+    if (fresh.status === 'deposit_pending' && fresh.hold_expires_ms <= Date.now()) {
+      // late payment: only confirm if the slot is still free
+      const clash = (await tx.listBlocking(fresh.resources, fresh.start_ms - DAY_MS, fresh.end_ms + DAY_MS, Date.now()))
+        .some((e) => e.id !== fresh.id && overlaps(fresh.start_ms, fresh.end_ms, fresh.buffer_minutes, e));
+      if (clash) return { code: 409, body: { status: 'late_payment_conflict', message: 'Hold expired and slot was taken – refund required' }, entry: null };
     }
-    await store.setStatus(b.id, 'confirmed');
-    // HIGHLEVEL HOOK: move the opportunity to "Booked/Confirmed" and trigger confirmation email/SMS here.
-    res.json({ status: 'confirmed', booking_id: b.id });
-  })
-);
+    const updated = await tx.setStatus(fresh.id, 'confirmed', { payment_id: str(payment_id, 100), deposit_paid_at: new Date().toISOString() });
+    return { code: 200, body: { status: 'confirmed', booking_id: fresh.id }, entry: updated };
+  });
+  if (out.entry) fireSync('confirmed', out.entry);
+  res.status(out.code).json(out.body);
+}));
 
-// POST /admin/manual-bookings  (header x-admin-key) – block time for phone/Bookeo/Square bookings.
-// body: { experience_id | resources, date, start_time, duration_minutes, buffer_minutes?, note? }
-app.post(
-  '/admin/manual-bookings',
-  wrap(async (req, res) => {
-    if (!process.env.ADMIN_API_KEY) throw new HttpError(503, 'ADMIN_API_KEY is not configured');
-    if (!safeEqual(req.get('x-admin-key'), process.env.ADMIN_API_KEY)) throw new HttpError(401, 'Bad admin key');
-    const r = parseSchedulingInput(req.body);
-    const start = parseStart(req.body);
-    const result = await attemptPlace({
-      r,
-      start,
-      status: 'manual',
-      enforceHours: false, // manual bookings may sit outside normal hours, but still can't overlap
-      details: { experience_id: req.body.experience_id, note: String(req.body.note || '').slice(0, 500) },
-    });
-    res.status(result.code).json(result.body);
-  })
-);
+// ---- POST /admin/manual-bookings: { resources[], date, start_time, duration_minutes, buffer_minutes?, note?, external_ref? } ----
+app.post('/admin/manual-bookings', adminAuth, wrap(async (req, res) => {
+  const b = req.body || {};
+  const resources = [...new Set(Array.isArray(b.resources) ? b.resources.map(String) : [])].sort();
+  if (!resources.length || resources.some((x) => !KNOWN_RESOURCES.has(x))) throw new HttpError(400, `resources must be from: ${[...KNOWN_RESOURCES].join(', ')}`);
+  if (!Number.isInteger(b.duration_minutes) || b.duration_minutes < 30 || b.duration_minutes > 1440) throw new HttpError(400, 'invalid duration_minutes');
+  if (typeof b.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(b.date)) throw new HttpError(400, 'date must be YYYY-MM-DD');
+  const start = parseStart(b, b.date);
+  const startMs = start.toMillis();
+  const externalRef = str(b.external_ref, 100) || null;
+  const result = await attemptPlace({
+    resources, startMs, endMs: startMs + b.duration_minutes * 60000,
+    bufferMin: Math.max(CONFIG.MANDATORY_BUFFER_MIN, Number.isInteger(b.buffer_minutes) ? b.buffer_minutes : 0),
+    status: 'manual', externalRef,
+    idempotencyKey: externalRef ? `ext:${externalRef}` : null, fingerprint: externalRef ? `${startMs}:${resources.join(',')}` : null,
+    details: { note: str(b.note, 500) }, // manual bookings may sit outside normal hours/notice but can never overlap
+  });
+  res.status(result.code).json(result.body);
+}));
+
+async function findBooking(body) {
+  const b = body || {};
+  const found = b.booking_id ? await store.getById(String(b.booking_id)) : b.external_ref ? await store.getByExternalRef(String(b.external_ref)) : null;
+  if (!found) throw new HttpError(404, 'Booking not found');
+  return found;
+}
+
+// ---- POST /admin/bookings/cancel { booking_id | external_ref } -> releases ALL linked resources ----
+app.post('/admin/bookings/cancel', adminAuth, wrap(async (req, res) => {
+  const b = await findBooking(req.body);
+  const updated = await store.setStatus(b.id, 'cancelled', { cancelled_at: new Date().toISOString() });
+  fireSync('cancelled', updated);
+  res.json({ status: 'cancelled', booking_id: b.id }); // refunds/credits follow approved policy – handled outside this API
+}));
+
+// ---- POST /admin/bookings/reschedule { booking_id | external_ref, date, start_time } ----
+// New time is secured on ALL resources first; on any failure the original reservation is untouched.
+app.post('/admin/bookings/reschedule', adminAuth, wrap(async (req, res) => {
+  const b = await findBooking(req.body);
+  const dateStr = str(req.body.date, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) throw new HttpError(400, 'date must be YYYY-MM-DD');
+  const start = parseStart(req.body, dateStr);
+  const newStart = start.toMillis();
+  const newEnd = newStart + (b.end_ms - b.start_ms);
+  const day = DateTime.fromISO(dateStr, { zone: TZ }).startOf('day');
+
+  const out = await store.transaction(b.resources, async (tx) => {
+    const fresh = await tx.getById(b.id);
+    if (!fresh || !['confirmed', 'manual', 'deposit_pending'].includes(fresh.status)) return { code: 409, body: { status: 'not_reschedulable' } };
+    const exp = EXPERIENCES[fresh.experience_id];
+    if (exp && !candidateStarts(day, exp.hours, fresh.duration_min, fresh.buffer_minutes, 0).some((c) => c.toMillis() === newStart))
+      return { code: 422, body: { status: 'invalid_slot', message: 'Outside operating hours or blacked out.' } };
+    const nearby = (await tx.listBlocking(fresh.resources, newStart - DAY_MS, newEnd + DAY_MS, Date.now())).filter((e) => e.id !== fresh.id);
+    if (nearby.some((e) => overlaps(newStart, newEnd, fresh.buffer_minutes, e))) return { code: 409, body: { status: 'conflict', message: 'New time unavailable; original booking kept.' } };
+    await tx.updateTimes(fresh.id, newStart, newEnd);
+    return { code: 200, body: { status: 'rescheduled', booking_id: fresh.id }, entry: { ...fresh, start_ms: newStart, end_ms: newEnd } };
+  });
+  if (out.entry) fireSync('rescheduled', out.entry);
+  res.status(out.code).json(out.body);
+}));
 
 app.use((_req, res) => res.status(404).json({ error: 'Not found' }));
-
 // eslint-disable-next-line no-unused-vars
 app.use((err, _req, res, _next) => {
   if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON body' });
   if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
-  console.error(err);
+  console.error(err.message); // never log customer payloads
   res.status(500).json({ error: 'Internal server error' });
 });
 
-/* Vercel imports the app; Render/local run the server. */
 module.exports = app;
 if (require.main === module) {
   const port = process.env.PORT || 3000;
-  app.listen(port, () => console.log(`Party Game USA API listening on :${port}`));
+  app.listen(port, () => console.log(`Party Game USA API v4.4 on :${port} (store: ${store.kind})`));
 }
