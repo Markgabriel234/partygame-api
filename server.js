@@ -10,6 +10,8 @@
  *   POST /admin/bookings/reschedule    move a booking; old time kept if the new one fails
  *   GET  /health
  *
+ * 4.4.1: payment webhook can match a hold by customer email (HighLevel workflow), checkout link prefilled.
+ *
  * AUTHORITATIVE SCHEDULER: this API + its Postgres database. HighLevel calendars are a
  * mirror/record (see syncToHighLevel). Calendar count in HighLevel does not affect
  * double-booking protection; the database locks do.
@@ -134,6 +136,14 @@ function createMemoryStore() {
     async remove(id) { bookings.delete(id); },
     async getById(id) { return bookings.get(id) || null; },
     async getByExternalRef(ref) { return [...bookings.values()].find((b) => b.external_ref === ref) || null; },
+    async findPendingByEmail(email) {
+      const since = Date.now() - 24 * 3600000;
+      return (
+        [...bookings.values()]
+          .filter((b) => b.status === 'deposit_pending' && b.customer && b.customer.email === email && Date.parse(b.created_at) > since)
+          .sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0] || null
+      );
+    },
     async setStatus(id, status, patch = {}) {
       const b = bookings.get(id);
       if (!b) return null;
@@ -198,6 +208,16 @@ function createPostgresStore(connectionString) {
     async remove(id) { await db.query('delete from bookings where id=$1', [id]); },
     async getById(id) { return toEntry((await db.query('select * from bookings where id=$1', [id])).rows[0]); },
     async getByExternalRef(ref) { return toEntry((await db.query('select * from bookings where external_ref=$1', [ref])).rows[0]); },
+    async findPendingByEmail(email) {
+      const { rows } = await db.query(
+        `select * from bookings
+          where status='deposit_pending' and data->'customer'->>'email' = $1
+            and created_at > now() - interval '24 hours'
+          order by created_at desc limit 1`,
+        [email]
+      );
+      return toEntry(rows[0]);
+    },
     async setStatus(id, status, patch = {}) {
       const { rows } = await db.query(
         `update bookings set status=$2, data = data || $3::jsonb where id=$1 returning *`,
@@ -356,6 +376,11 @@ async function createCheckoutUrl(entry) {
   const url = new URL(CONFIG.CHECKOUT_BASE_URL);
   if (url.protocol !== 'https:' || !CONFIG.APPROVED_CHECKOUT_HOSTS.includes(url.hostname)) throw new Error('Checkout host not approved');
   url.searchParams.set('booking_id', entry.id);
+  const c = entry.customer || {}; // prefill the HL checkout so the payment email matches the booking email
+  if (c.email) url.searchParams.set('email', c.email);
+  if (c.first_name) url.searchParams.set('first_name', c.first_name);
+  if (c.last_name) url.searchParams.set('last_name', c.last_name);
+  if (c.phone) url.searchParams.set('phone', c.phone);
   return url.toString();
 }
 
@@ -510,16 +535,23 @@ app.post('/reserve', wrap(async (req, res) => {
   res.status(result.code).json(result.body);
 }));
 
-// ---- POST /webhooks/payment-confirmed  { booking_id, amount_cents, payment_id } ----
-// Only an authenticated provider/GHL event confirms a booking. A browser redirect is NOT proof of payment.
+// ---- POST /webhooks/payment-confirmed  { booking_id | email, amount_cents, payment_id } ----
+// Called by the HighLevel workflow "Payment received" (product = Booking Deposit). Only this authenticated
+// event confirms a booking – a browser redirect is NOT proof of payment.
+// Auth: header x-webhook-secret (preferred) or ?secret= in the URL if the HL webhook action cannot send headers.
+// Matching: booking_id if given, otherwise the newest unconfirmed hold (last 24h) with the same customer email.
 app.post('/webhooks/payment-confirmed', wrap(async (req, res) => {
   if (!process.env.PAYMENT_WEBHOOK_SECRET) throw new HttpError(503, 'PAYMENT_WEBHOOK_SECRET is not configured');
-  if (!safeEqual(req.get('x-webhook-secret'), process.env.PAYMENT_WEBHOOK_SECRET)) throw new HttpError(401, 'Bad secret');
-  const { booking_id, amount_cents, payment_id } = req.body || {};
-  if (amount_cents !== CONFIG.DEPOSIT_CENTS) throw new HttpError(422, 'Deposit amount mismatch');
-  const b = await store.getById(String(booking_id || ''));
-  if (!b) throw new HttpError(404, 'Booking not found');
-  if (b.status === 'confirmed') return res.json({ status: 'confirmed', booking_id: b.id, duplicate: true }); // duplicate provider event
+  if (!safeEqual(req.get('x-webhook-secret') || req.query.secret, process.env.PAYMENT_WEBHOOK_SECRET)) throw new HttpError(401, 'Bad secret');
+  const body = req.body || {};
+  if (Number(body.amount_cents) !== CONFIG.DEPOSIT_CENTS) throw new HttpError(422, 'Deposit amount mismatch');
+  const email = str(body.email, 200).toLowerCase();
+  let b = null;
+  if (body.booking_id) b = await store.getById(String(body.booking_id));
+  else if (email) b = await store.findPendingByEmail(email);
+  if (!b) throw new HttpError(404, 'No matching booking – reconcile manually');
+  const payment_id = String(body.payment_id || '');
+  if (b.status === 'confirmed') return res.json({ status: 'confirmed', booking_id: b.id, duplicate: true }); // duplicate event
   if (b.status === 'cancelled') throw new HttpError(409, 'Booking was cancelled – refund/reconcile manually');
 
   const out = await store.transaction(b.resources, async (tx) => {
