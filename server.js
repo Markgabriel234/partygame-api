@@ -96,7 +96,10 @@ const EXCLUSIVE = [['decor', 'backdrop']]; // mutually exclusive decorations
  * Left EMPTY on purpose: inventory/assignments must be confirmed with Van, not invented. If a truck/room
  * moon-bounce add-on uses the same physical inflatable as the standalone rentals, map it here.
  */
-const ADDON_RESOURCES = {};
+const ADDON_RESOURCES = {
+  mobile_bounce: ['inflatable_combo'],
+  room_bounce: ['inflatable_combo'],
+};
 
 const TRAVEL = { t0: 0, t1: 75, t2: 100, t3: 150, t4: null }; // t4 = beyond 49 miles: quote only
 
