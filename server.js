@@ -624,8 +624,10 @@ app.post('/admin/manual-bookings', adminAuth, wrap(async (req, res) => {
   const resources = [...new Set(Array.isArray(b.resources) ? b.resources.map(String) : [])].sort();
   if (!resources.length || resources.some((x) => !KNOWN_RESOURCES.has(x))) throw new HttpError(400, `resources must be from: ${[...KNOWN_RESOURCES].join(', ')}`);
   if (!Number.isInteger(b.duration_minutes) || b.duration_minutes < 30 || b.duration_minutes > 1440) throw new HttpError(400, 'invalid duration_minutes');
-  if (typeof b.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(b.date)) throw new HttpError(400, 'date must be YYYY-MM-DD');
-  const start = parseStart(b, b.date);
+  const rawIso = b.start_iso ? DateTime.fromISO(String(b.start_iso), { setZone: true }).setZone(TZ) : null;
+  const dateStr = /^\d{4}-\d{2}-\d{2}$/.test(String(b.date || '')) ? String(b.date) : rawIso && rawIso.isValid ? rawIso.toISODate() : '';
+  if (!dateStr) throw new HttpError(400, 'date must be YYYY-MM-DD');
+  const start = parseStart(b, dateStr);
   const startMs = start.toMillis();
   const externalRef = str(b.external_ref, 100) || null;
   const result = await attemptPlace({
